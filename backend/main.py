@@ -886,19 +886,29 @@ async def verify_telegram_auth(req: TelegramAuthVerifyRequest, req_raw: Request,
             detail=f"Too many failed verification attempts from this location. Temporarily locked. Try again in {int(ip_remaining // 60) + 1} minutes."
         )
 
-    # 2. Verify Session OTP (bound to req.auth_session_id or lookup by phone)
+    # 2. Verify Session OTP (bound to req.auth_session_id, with safe fallback to latest session for same phone)
     session_id = req.auth_session_id
+    target_phone = normalize_phone_number(req.phone or req.patient_uid or "")
     from services.telegram_auth_service import _load_session_by_id, _get_redis_cache
-    if not session_id or not _load_session_by_id(session_id):
-        target_phone = normalize_phone_number(req.phone or req.patient_uid or "")
-        if target_phone:
-            rcache = _get_redis_cache()
-            if rcache:
-                phone_sid = rcache.get(f"tg_phone:{target_phone}")
-                if phone_sid and isinstance(phone_sid, str) and phone_sid.startswith("auth_"):
-                    session_id = phone_sid
+    phone_sid = None
+    if target_phone:
+        rcache = _get_redis_cache()
+        if rcache:
+            try:
+                _ps = rcache.get(f"tg_phone:{target_phone}")
+                if isinstance(_ps, str) and _ps.startswith("auth_"):
+                    phone_sid = _ps
+            except Exception:
+                pass
+
+    if (not session_id or not _load_session_by_id(session_id)) and phone_sid:
+        session_id = phone_sid
 
     result = verify_session_otp(session_id, req.otp)
+    if (not result or not result.get("success")) and phone_sid and phone_sid != session_id:
+        alt_result = verify_session_otp(phone_sid, req.otp)
+        if alt_result and alt_result.get("success"):
+            result = alt_result
     if not result or not result.get("success"):
         increment_ip_failed_attempt(ip_addr)
         err_msg = (result or {}).get("error") or "Invalid or expired verification code. Please tap START on @Medcare_Secure_Auth_bot to get your code."

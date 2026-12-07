@@ -678,9 +678,20 @@ function setupAuthFormListeners() {
                 const data = await res.json();
                 currentLoginSessionId = data.auth_session_id;
 
+                const loginStepBox = loginOtpGroup.querySelector('.telegram-step-box');
+                if (loginStepBox) {
+                    if (data.otp_delivered_directly) {
+                        loginStepBox.innerHTML = '<strong><i class="fas fa-check-circle" style="color: #10b981;"></i> OTP Sent Directly!</strong> Your 6-digit security code has been pushed to your linked Telegram chat (<code>@Medcare_Secure_Auth_bot</code>). Check Telegram and enter it below:';
+                    } else {
+                        loginStepBox.innerHTML = '<strong><i class="fab fa-telegram" style="color: #0088cc;"></i> Step 1 (One-Time Setup):</strong> Tap the blue button below to open <code>@Medcare_Secure_Auth_bot</code> and press <strong>START</strong> (or send your 10-digit number in chat) to receive your code immediately. Future OTPs will arrive automatically!';
+                    }
+                }
+
                 if (loginTelegramLink && data.telegram_url) {
                     loginTelegramLink.href = data.telegram_url;
-                    window.open(data.telegram_url, '_blank');
+                    if (!data.otp_delivered_directly) {
+                        window.open(data.telegram_url, '_blank');
+                    }
                 }
 
                 loginCredentialsGroup.classList.add('hidden');
@@ -801,9 +812,20 @@ function setupAuthFormListeners() {
                 const data = await res.json();
                 currentRegisterSessionId = data.auth_session_id;
 
+                const regStepBox = registerOtpGroup.querySelector('.telegram-step-box');
+                if (regStepBox) {
+                    if (data.otp_delivered_directly) {
+                        regStepBox.innerHTML = '<strong><i class="fas fa-check-circle" style="color: #10b981;"></i> OTP Sent Directly!</strong> Your 6-digit security code has been pushed to your linked Telegram chat (<code>@Medcare_Secure_Auth_bot</code>). Check Telegram and enter it below:';
+                    } else {
+                        regStepBox.innerHTML = '<strong><i class="fab fa-telegram" style="color: #0088cc;"></i> Step 1 (One-Time Setup):</strong> Tap the blue button below to open <code>@Medcare_Secure_Auth_bot</code> and press <strong>START</strong> (or send your 10-digit number in chat) to receive your code immediately. Future OTPs will arrive automatically!';
+                    }
+                }
+
                 if (registerTelegramLink && data.telegram_url) {
                     registerTelegramLink.href = data.telegram_url;
-                    window.open(data.telegram_url, '_blank');
+                    if (!data.otp_delivered_directly) {
+                        window.open(data.telegram_url, '_blank');
+                    }
                 }
 
                 registerCredentialsGroup.classList.add('hidden');

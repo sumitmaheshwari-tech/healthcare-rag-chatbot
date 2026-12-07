@@ -55,6 +55,84 @@ def _get_redis_cache():
         return None
 
 
+def _save_phone_chat_link(phone: str, chat_id: int) -> None:
+    """Persist bidirectional 10-digit phone <-> Telegram chat_id link (30-day TTL in Redis)."""
+    norm_phone = _normalize_phone(phone)
+    if not norm_phone or len(norm_phone) != 10 or not chat_id:
+        return
+    rcache = _get_redis_cache()
+    if not rcache:
+        return
+    ttl_30d = 86400 * 30
+    try:
+        if getattr(rcache, "is_connected", False) and getattr(rcache, "client", None):
+            rcache.client.set(f"tg_phone_chat:{norm_phone}", str(chat_id), ex=ttl_30d)
+            rcache.client.set(f"tg_chat_phone:{chat_id}", norm_phone, ex=ttl_30d)
+        else:
+            rcache.set(f"tg_phone_chat:{norm_phone}", str(chat_id))
+            rcache.set(f"tg_chat_phone:{chat_id}", norm_phone)
+    except Exception as e:
+        print(f"[AUTH LINK WARNING] Failed to persist phone-chat link: {e}")
+
+
+def _get_chat_id_for_phone(phone: str) -> Optional[int]:
+    """Retrieve the previously linked Telegram chat_id for a 10-digit phone number."""
+    norm_phone = _normalize_phone(phone)
+    if not norm_phone or len(norm_phone) != 10:
+        return None
+    rcache = _get_redis_cache()
+    if not rcache:
+        return None
+    try:
+        val = rcache.get(f"tg_phone_chat:{norm_phone}")
+        if val is not None and str(val).strip().lstrip("-").isdigit():
+            return int(str(val).strip())
+    except Exception:
+        pass
+    return None
+
+
+def _get_phone_for_chat(chat_id: int) -> str:
+    """Retrieve the previously linked 10-digit phone number for a Telegram chat_id."""
+    if not chat_id:
+        return ""
+    rcache = _get_redis_cache()
+    if not rcache:
+        return ""
+    try:
+        val = rcache.get(f"tg_chat_phone:{chat_id}")
+        if val:
+            return _normalize_phone(str(val))
+    except Exception:
+        pass
+    return ""
+
+
+def _load_pending_session_for_phone(phone: str):
+    """Return (session_id, session_data) if an active unexpired session exists for this phone."""
+    norm_phone = _normalize_phone(phone)
+    if not norm_phone or len(norm_phone) != 10:
+        return None, None
+    now = time.time()
+    rcache = _get_redis_cache()
+    if rcache:
+        try:
+            phone_sid = rcache.get(f"tg_phone:{norm_phone}")
+            if isinstance(phone_sid, str) and phone_sid.startswith("auth_"):
+                sess = _load_session_by_id(phone_sid)
+                if sess and sess.get("expires_at", 0) > now:
+                    return phone_sid, sess
+        except Exception:
+            pass
+    # Fallback scan in-memory active sessions
+    with _sessions_lock:
+        for sid, sess in list(_active_sessions.items()):
+            s_phone = _normalize_phone(sess.get("data", {}).get("phone", ""))
+            if s_phone == norm_phone and sess.get("expires_at", 0) > now:
+                return sid, sess
+    return None, None
+
+
 def _get_bot_token() -> str:
     token = settings.TELEGRAM_AUTH_BOT_TOKEN or settings.TELEGRAM_BOT_TOKEN
     if not token or not token.startswith("9029603086:"):
@@ -404,55 +482,55 @@ def create_auth_session(flow: str, data: Dict[str, Any], base_url: str = "") -> 
 
     target_phone = _normalize_phone(data.get("phone", ""))
     admin_phone = _normalize_phone(getattr(settings, "ADMIN_PHONE", "6398023059"))
+    direct_delivered = False
+    delivery_channel = "telegram_start_required"
 
-    # If phone is the configured ADMIN_PHONE (6398023059), attach admin chat ID
+    # Determine known destination Telegram chat_id (Admin phone OR previously linked patient phone)
+    known_chat_id: Optional[int] = None
     if target_phone and target_phone == admin_phone:
         admin_chat_id = _get_active_admin_chat_id()
-        if admin_chat_id and str(admin_chat_id).isdigit():
-            session_payload["chat_id"] = int(admin_chat_id)
+        if admin_chat_id and str(admin_chat_id).lstrip("-").isdigit():
+            known_chat_id = int(admin_chat_id)
+    elif target_phone:
+        known_chat_id = _get_chat_id_for_phone(target_phone)
+
+    if known_chat_id:
+        session_payload["chat_id"] = known_chat_id
 
     _save_session_Everywhere(session_id, session_payload)
 
-    # Proactive delivery 1: Admin Phone (6398023059) -> Deliver immediately to Admin Chat ID (9224791176)
-    if target_phone and target_phone == admin_phone:
-        admin_chat_id = _get_active_admin_chat_id()
-        if admin_chat_id and str(admin_chat_id).isdigit():
-            flow_name = "Registration" if flow == "register" else "Sign In"
-            otp_msg = (
-                f"🏥 <b>MedCare Admin — {flow_name} Verification Code</b>\n\n"
-                f"Hello <b>Admin</b>,\n\n"
-                f"Your 6-digit security code for mobile <b>+91-••••••{target_phone[-4:]}</b> is:\n\n"
-                f"👉 <code>{otp_code}</code> 👈\n\n"
-                f"<i>(Tap the code above to copy it)</i>\n\n"
-                f"📋 <b>Next Step:</b> Enter this code on the MedCare website to log in.\n\n"
-                f"⏱ <b>Valid for:</b> 10 minutes (Max 3 attempts)\n"
-                f"🔒 <i>Never share this code with anyone.</i>"
-            )
-            _send_telegram_direct_message(int(admin_chat_id), otp_msg)
+    # Proactive Telegram Delivery: Admin phone OR any patient who has previously linked their phone with @Medcare_Secure_Auth_bot
+    if known_chat_id:
+        flow_name = "Registration" if flow == "register" else "Sign In"
+        is_admin_phone = bool(target_phone and target_phone == admin_phone)
+        user_name = "Admin" if is_admin_phone else (data.get("name") or "Patient")
+        title_label = "MedCare Admin" if is_admin_phone else "MedCare Hospital"
+        otp_msg = (
+            f"🏥 <b>{title_label} — {flow_name} Verification Code</b>\n\n"
+            f"Hello <b>{user_name}</b>,\n\n"
+            f"Your 6-digit one-time verification code for <b>+91-••••••{target_phone[-4:] if len(target_phone) >= 4 else 'XXXX'}</b> is:\n\n"
+            f"👉 <code>{otp_code}</code> 👈\n\n"
+            f"<i>(Tap the code above to copy it)</i>\n\n"
+            f"📋 <b>Next Step:</b> Enter this code on the MedCare website to complete your {flow_name}.\n\n"
+            f"⏱ <b>Valid for:</b> 10 minutes (Max 3 attempts)\n"
+            f"🔒 <i>Never share this code with anyone.</i>"
+        )
+        if _send_telegram_direct_message(known_chat_id, otp_msg):
+            direct_delivered = True
+            delivery_channel = "telegram_direct"
+            session_payload["status"] = "OTP_SENT"
+            _save_session_Everywhere(session_id, session_payload, update_existing=True)
 
-    # Proactive delivery 2: Known previously linked user phone -> Deliver immediately to their Telegram chat
-    elif target_phone:
-        rcache = _get_redis_cache()
-        if rcache:
-            try:
-                known_chat = rcache.get(f"tg_phone_chat:{target_phone}")
-                if known_chat and str(known_chat).isdigit():
-                    flow_name = "Registration" if flow == "register" else "Sign In"
-                    user_name = data.get("name", "Patient")
-                    otp_msg = (
-                        f"🏥 <b>MedCare Hospital — {flow_name} Verification Code</b>\n\n"
-                        f"Hello <b>{user_name}</b>,\n\n"
-                        f"Your 6-digit one-time verification code is:\n\n"
-                        f"👉 <code>{otp_code}</code> 👈\n\n"
-                        f"<i>(Tap the code above to copy it)</i>\n\n"
-                        f"📋 <b>Next Step:</b> Enter this code on the MedCare website to complete your {flow_name}.\n\n"
-                        f"📱 <b>Associated Mobile:</b> •••• ••• {target_phone[-4:]}\n"
-                        f"⏱ <b>Valid for:</b> 10 minutes (Max 3 attempts)\n"
-                        f"🔒 <i>Never share this code with anyone.</i>"
-                    )
-                    _send_telegram_direct_message(int(known_chat), otp_msg)
-            except Exception as e:
-                print(f"[AUTH PROACTIVE WARNING] {e}")
+    # Optional SMS Delivery if Twilio credentials are configured in environment
+    if target_phone and os.getenv("TWILIO_ACCOUNT_SID") and os.getenv("TWILIO_AUTH_TOKEN") and os.getenv("TWILIO_PHONE_NUMBER"):
+        try:
+            from services.otp_service import send_otp_sms
+            sms_to = f"+91{target_phone}" if len(target_phone) == 10 else target_phone
+            if send_otp_sms(sms_to, otp_code):
+                direct_delivered = True
+                delivery_channel = "telegram_and_sms" if delivery_channel == "telegram_direct" else "sms_direct"
+        except Exception as sms_err:
+            print(f"[AUTH SMS WARNING] {sms_err}")
 
     if settings.ENV != "production":
         print("\n" + "=" * 60)
@@ -468,6 +546,8 @@ def create_auth_session(flow: str, data: Dict[str, Any], base_url: str = "") -> 
         "bot_username": bot_username,
         "telegram_url": telegram_deep_link,
         "expires_in_seconds": 600,
+        "otp_delivered_directly": direct_delivered,
+        "delivery_channel": delivery_channel,
     }
 
 
@@ -576,7 +656,7 @@ def process_telegram_update(update: dict) -> bool:
     def _deliver_otp(session_id: str, s_data: dict, phone_verified: bool = False):
         otp = s_data["otp"]
         flow_name = "Registration" if s_data.get("flow") == "register" else "Sign In"
-        web_phone = s_data.get("data", {}).get("phone", "")
+        web_phone = _normalize_phone(s_data.get("data", {}).get("phone", ""))
         masked_phone = web_phone[-4:] if len(web_phone) >= 4 else (web_phone or "XXXX")
 
         with _sessions_lock:
@@ -584,6 +664,10 @@ def process_telegram_update(update: dict) -> bool:
         s_data["chat_id"] = chat_id
         s_data["status"] = "PHONE_VERIFIED_OTP_SENT" if phone_verified else "OTP_SENT"
         _save_session_Everywhere(session_id, s_data, update_existing=True)
+
+        # Persist long-term phone <-> chat_id mapping so future OTPs push automatically!
+        if web_phone and len(web_phone) == 10:
+            _save_phone_chat_link(web_phone, chat_id)
 
         otp_delivery_text = (
             f"🏥 <b>MedCare Hospital — {flow_name} Verification Code</b>\n\n"
@@ -598,7 +682,7 @@ def process_telegram_update(update: dict) -> bool:
         )
         remove_kb = {"remove_keyboard": True}
         _send_telegram_direct_message(chat_id, otp_delivery_text, reply_markup=remove_kb)
-        print(f"[AUTH BOT] OTP delivered to {first_name} (Chat ID: {chat_id}) for session {session_id}")
+        print(f"[AUTH BOT] OTP delivered to {first_name} (Chat ID: {chat_id}) for session {session_id} (phone={masked_phone})")
         return True
 
     # ── 2. Handle Admin Phone Registration ("/admin 6398023059") ──
@@ -634,45 +718,36 @@ def process_telegram_update(update: dict) -> bool:
             )
             return True
 
-        # Remember this contact_phone -> chat_id mapping in Redis for future OTPs
-        rcache = _get_redis_cache()
-        if rcache and contact_phone:
-            try:
-                rcache.set(f"tg_phone_chat:{contact_phone}", str(chat_id))
-            except Exception:
-                pass
+        # Remember this contact_phone -> chat_id mapping (30-day TTL) for future direct push OTPs
+        if contact_phone:
+            _save_phone_chat_link(contact_phone, chat_id)
 
         # If the shared phone matches the Admin phone (6398023059), automatically link Admin Chat ID
         if contact_phone and contact_phone == admin_phone:
             _set_active_admin_chat_id(chat_id)
 
-        # Check if there is an active session for this phone
-        active_sess = None
-        sid = None
-        if rcache and contact_phone:
-            try:
-                phone_sid = rcache.get(f"tg_phone:{contact_phone}")
-                if phone_sid and isinstance(phone_sid, str) and phone_sid.startswith("auth_"):
-                    sid = phone_sid
-                    active_sess = _load_session_by_id(phone_sid)
-            except Exception:
-                pass
+        # First check if there is an active pending website session for this phone!
+        sid, active_sess = _load_pending_session_for_phone(contact_phone)
+        if active_sess and sid:
+            return _deliver_otp(sid, active_sess, phone_verified=True)
 
-        if not active_sess:
-            active_sess = _load_session_for_chat(chat_id)
-
+        active_sess = _load_session_for_chat(chat_id)
         if active_sess and active_sess.get("expires_at", 0) > now:
-            if not sid:
-                sid = active_sess.get("session_id")
-            if sid:
-                return _deliver_otp(sid, active_sess, phone_verified=True)
+            rcache = _get_redis_cache()
+            chat_sid = rcache.get(f"tg_chat:{chat_id}") if rcache else None
+            if not chat_sid:
+                with _sessions_lock:
+                    chat_sid = _chat_to_session.get(chat_id)
+            if chat_sid:
+                return _deliver_otp(chat_sid, active_sess, phone_verified=True)
 
-        # If no pending session, create a fresh session right now for this phone!
+        # No pending website session yet -> create a fresh login session for this phone and deliver OTP
         new_sess = create_auth_session(flow="login", data={"phone": contact_phone, "patient_uid": ""})
         fresh_sid = new_sess["auth_session_id"]
-        fresh_data = _load_session_by_id(fresh_sid)
-        if fresh_data:
-            return _deliver_otp(fresh_sid, fresh_data, phone_verified=True)
+        if not new_sess.get("otp_delivered_directly"):
+            fresh_data = _load_session_by_id(fresh_sid)
+            if fresh_data:
+                return _deliver_otp(fresh_sid, fresh_data, phone_verified=True)
 
         return True
 
@@ -698,7 +773,35 @@ def process_telegram_update(update: dict) -> bool:
 
         return _deliver_otp(target_session_id, session_data)
 
-    # ── 5. Check if this specific chat_id has an active pending session ──
+    # ── 5. Check if user typed a 10-digit mobile number directly in chat (e.g. 7579796446) ──
+    digits = _normalize_phone(text)
+    if len(digits) == 10:
+        _save_phone_chat_link(digits, chat_id)
+        if digits == admin_phone:
+            _set_active_admin_chat_id(chat_id)
+
+        # IMPORTANT: Deliver the EXISTING pending website session (registration or login) FIRST!
+        existing_sid, existing_sess = _load_pending_session_for_phone(digits)
+        if existing_sid and existing_sess:
+            return _deliver_otp(existing_sid, existing_sess)
+
+        # Otherwise create a fresh login session for this 10-digit phone and deliver OTP
+        new_sess = create_auth_session(flow="login", data={"phone": digits, "patient_uid": ""})
+        sid = new_sess["auth_session_id"]
+        if not new_sess.get("otp_delivered_directly"):
+            sess_data = _load_session_by_id(sid)
+            if sess_data:
+                return _deliver_otp(sid, sess_data)
+        return True
+
+    # ── 6. Check if this chat_id has a previously linked phone with a pending website session ──
+    linked_phone = _get_phone_for_chat(chat_id)
+    if linked_phone:
+        linked_sid, linked_sess = _load_pending_session_for_phone(linked_phone)
+        if linked_sid and linked_sess:
+            return _deliver_otp(linked_sid, linked_sess)
+
+    # ── 7. Check if this specific chat_id has an active pending session ──
     active_session = _load_session_for_chat(chat_id)
     if active_session and active_session.get("expires_at", 0) > now:
         sid = None
@@ -717,22 +820,24 @@ def process_telegram_update(update: dict) -> bool:
         if sid:
             return _deliver_otp(sid, active_session)
 
-    # ── 6. Check if user typed a 10-digit mobile number directly in chat (e.g. 6398023059) ──
-    digits = _normalize_phone(text)
-    if len(digits) == 10:
-        new_sess = create_auth_session(flow="login", data={"phone": digits, "patient_uid": ""})
-        sid = new_sess["auth_session_id"]
-        sess_data = _load_session_by_id(sid)
-        if sess_data:
-            return _deliver_otp(sid, sess_data)
-
-    # ── 7. If this is the Admin Chat ID, automatically generate & deliver OTP on bare /start ──
-    if is_admin or text.lower() in ("/start", "/otp", "/code", "start", "otp", "code", "login"):
+    # ── 8. For Admin chat OR previously linked patient sending bare /start or /otp, issue fresh OTP ──
+    if is_admin and text.lower() in ("/start", "/otp", "/code", "start", "otp", "code", "login"):
         new_sess = create_auth_session(flow="login", data={"phone": admin_phone, "patient_uid": ""})
         sid = new_sess["auth_session_id"]
-        sess_data = _load_session_by_id(sid)
-        if sess_data:
-            return _deliver_otp(sid, sess_data)
+        if not new_sess.get("otp_delivered_directly"):
+            sess_data = _load_session_by_id(sid)
+            if sess_data:
+                return _deliver_otp(sid, sess_data)
+        return True
+
+    if linked_phone and text.lower() in ("/start", "/otp", "/code", "start", "otp", "code", "login"):
+        new_sess = create_auth_session(flow="login", data={"phone": linked_phone, "patient_uid": ""})
+        sid = new_sess["auth_session_id"]
+        if not new_sess.get("otp_delivered_directly"):
+            sess_data = _load_session_by_id(sid)
+            if sess_data:
+                return _deliver_otp(sid, sess_data)
+        return True
 
     # ── 8. Default Welcome with Contact Sharing Option ──
     contact_btn_kb = {
