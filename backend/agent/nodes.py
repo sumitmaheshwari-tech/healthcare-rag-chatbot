@@ -40,12 +40,47 @@ def sanitize_messages_for_llm(messages):
                 continue
             if isinstance(msg, ToolMessage):
                 continue
+            # Normalize completed AIMessages to plain text so orphaned Gemini 3
+            # thought-signature blocks from stripped tool turns never corrupt Turn 2+
+            if isinstance(msg, AIMessage):
+                raw_c = msg.content
+                if isinstance(raw_c, list):
+                    plain = "".join(
+                        str(b.get("text", "")) if isinstance(b, dict) else str(b)
+                        for b in raw_c
+                    ).strip()
+                else:
+                    plain = str(raw_c or "").strip()
+                if plain:
+                    sanitized.append(AIMessage(content=plain))
+                continue
             sanitized.append(msg)
         else:
             # Active turn: Keep everything (HumanMessage, AIMessage with tool calls, ToolMessages)
             sanitized.append(msg)
             
-    return sanitized
+    # Enforce strict role alternation on completed turns before last_human_idx
+    # (prevents consecutive HumanMessages when an earlier turn had no AI text)
+    merged = []
+    for msg in sanitized:
+        if (
+            merged
+            and isinstance(msg, HumanMessage)
+            and isinstance(merged[-1], HumanMessage)
+        ):
+            merged[-1] = HumanMessage(content=f"{merged[-1].content}\n{msg.content}")
+        elif (
+            merged
+            and isinstance(msg, AIMessage)
+            and not getattr(msg, "tool_calls", None)
+            and isinstance(merged[-1], AIMessage)
+            and not getattr(merged[-1], "tool_calls", None)
+        ):
+            merged[-1] = AIMessage(content=f"{merged[-1].content}\n{msg.content}")
+        else:
+            merged.append(msg)
+
+    return merged
 
 
 def flatten_tool_calls(messages):
@@ -107,9 +142,14 @@ def get_fallback_llm(provider: str):
                     temperature=0,
                     request_timeout=60,
                 )
-        elif (provider == "gemini" or provider == "gemini-1.5-flash") and settings.GOOGLE_API_KEY:
+        elif provider in ("gemini", "gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-1.5-flash") and settings.GOOGLE_API_KEY:
             from langchain_google_genai import ChatGoogleGenerativeAI
-            model_name = "gemini-1.5-flash" if provider == "gemini-1.5-flash" else settings.LLM_MODEL.replace("models/", "")
+            if provider in ("gemini-3.5-flash", "gemini-3.1-flash-lite"):
+                model_name = provider
+            elif provider == "gemini-1.5-flash":
+                model_name = "gemini-3.5-flash"
+            else:
+                model_name = settings.LLM_MODEL.replace("models/", "")
             return ChatGoogleGenerativeAI(
                 model=model_name,
                 google_api_key=settings.GOOGLE_API_KEY,
@@ -303,7 +343,7 @@ async def agent_node(state, config, primary_llm, tools):
     trimmed_messages = [SystemMessage(content=full_system_prompt)] + trimmed_messages
 
     # ── Multi-Provider Failover Gateway ───────────────────────────────
-    providers_to_try = [settings.LLM_PROVIDER, "nvidia", "gemini-1.5-flash", "openrouter"]
+    providers_to_try = [settings.LLM_PROVIDER, "gemini-3.5-flash", "gemini-3.1-flash-lite", "openrouter"]
     
     # Remove duplicates while keeping order
     seen = set()
@@ -343,6 +383,17 @@ async def agent_node(state, config, primary_llm, tools):
                     )
                     if response is None:
                         raise RuntimeError(f"Provider '{provider}' returned empty response")
+                    has_tc = bool(getattr(response, "tool_calls", None))
+                    raw_c = getattr(response, "content", None)
+                    if isinstance(raw_c, list):
+                        text_c = "".join(
+                            str(b.get("text", "")) if isinstance(b, dict) else str(b)
+                            for b in raw_c
+                        ).strip()
+                    else:
+                        text_c = str(raw_c or "").strip()
+                    if not has_tc and not text_c:
+                        raise RuntimeError(f"Provider '{provider}' returned empty text and no tool calls")
                     return {"messages": [response]}
                 except asyncio.TimeoutError:
                     last_error = TimeoutError(f"Provider '{provider}' timed out after 15s")

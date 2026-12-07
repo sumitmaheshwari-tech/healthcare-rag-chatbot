@@ -31,17 +31,17 @@ _CHITCHAT_PATTERN = re.compile(
 
 _BOOKING_PATTERN = re.compile(
     r"("
-    r"book\s*(an?\s*)?(appointment|slot|session|consultation|visit|with\s*dr\.?|dr\.?|doctor|it|that|this)"
-    r"|schedule\s*(an?\s*)?(appointment|slot|session|consultation|visit|with\s*dr\.?|dr\.?|doctor)"
-    r"|cancel\s*(my\s*)?(appointment|slot|session|consultation|visit|booking)"
-    r"|reschedule\s*(my\s*)?(appointment|slot|session|consultation|visit|booking)"
+    r"\bbook\b.{0,40}\b(appointment|slot|session|consultation|visit|dr\.?|doctor|it|that|this|am|pm|tomorrow|today|\d{1,2}:\d{2}|\d{4}-\d{2}-\d{2})\b"
+    r"|\bschedule\b.{0,40}\b(appointment|slot|session|consultation|visit|dr\.?|doctor|am|pm|tomorrow|today)\b"
+    r"|\bcancel\b.{0,30}\b(appointment|slot|session|consultation|visit|booking)\b"
+    r"|\breschedule\b.{0,30}\b(appointment|slot|session|consultation|visit|booking)\b"
     r"|available\s*(slots?|times?|appointments?|doctors?)"
     r"|doctor\s*availab"
     r"|when\s*(is|are)\s*(dr\.?|doctor)\s*\w+\s*available"
     r"|i\s*(want|need|would\s*like)\s*to\s*(book|schedule|cancel|reschedule)"
-    r"|appointment"
+    r"|\bappointment\b"
     r"|make\s*(an?\s*)?(booking|reservation)"
-    r"|confirm\s*(my\s*)?(booking|appointment|slot)"
+    r"|confirm\s*(my\s*|the\s*)?(booking|appointment|slot)"
     r"|check\s*(doctor\s*)?availability"
     r")",
     re.IGNORECASE,
@@ -155,8 +155,10 @@ def classify_intent(query: str) -> Dict[str, object]:
     if _HOSPITAL_INFO_PATTERN.search(text):
         return {"intent": "HOSPITAL_INFO", "confidence": 0.95}
 
-    # Chitchat uses fullmatch-style (anchored) so it only fires on pure greetings
-    if _CHITCHAT_PATTERN.match(text):
+    # Chitchat MUST use fullmatch on punctuation-stripped text so messages like
+    # "Great, please book the 10:30 AM slot" or "Okay, tomorrow at 10 AM" are NEVER misclassified as CHITCHAT!
+    clean_chitchat = re.sub(r"[\s!.,?]+$", "", text).strip()
+    if _CHITCHAT_PATTERN.fullmatch(clean_chitchat):
         return {"intent": "CHITCHAT", "confidence": 0.95}
 
     return {"intent": "GENERAL_KNOWLEDGE", "confidence": 0.50}
