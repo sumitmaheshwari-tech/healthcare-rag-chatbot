@@ -31,8 +31,8 @@ _CHITCHAT_PATTERN = re.compile(
 
 _BOOKING_PATTERN = re.compile(
     r"("
-    r"book\s*(an?\s*)?(appointment|slot|session|consultation|visit)"
-    r"|schedule\s*(an?\s*)?(appointment|slot|session|consultation|visit)"
+    r"book\s*(an?\s*)?(appointment|slot|session|consultation|visit|with\s*dr\.?|dr\.?|doctor|it|that|this)"
+    r"|schedule\s*(an?\s*)?(appointment|slot|session|consultation|visit|with\s*dr\.?|dr\.?|doctor)"
     r"|cancel\s*(my\s*)?(appointment|slot|session|consultation|visit|booking)"
     r"|reschedule\s*(my\s*)?(appointment|slot|session|consultation|visit|booking)"
     r"|available\s*(slots?|times?|appointments?|doctors?)"
@@ -41,6 +41,7 @@ _BOOKING_PATTERN = re.compile(
     r"|i\s*(want|need|would\s*like)\s*to\s*(book|schedule|cancel|reschedule)"
     r"|appointment"
     r"|make\s*(an?\s*)?(booking|reservation)"
+    r"|confirm\s*(my\s*)?(booking|appointment|slot)"
     r"|check\s*(doctor\s*)?availability"
     r")",
     re.IGNORECASE,
@@ -140,18 +141,19 @@ def classify_intent(query: str) -> Dict[str, object]:
     if _OUT_OF_DOMAIN_PATTERN.search(text):
         return {"intent": "OUT_OF_DOMAIN", "confidence": 0.99}
 
-    # Order matters: check most specific patterns next
-    if _DIRECT_ACTION_PATTERN.search(text):
-        return {"intent": "DIRECT_ACTION", "confidence": 0.95}
-
+    # Order matters: booking & profile queries must take priority over login keywords
+    # (e.g., "I am already signed in, book my appointment" must route to BOOKING_INTENT)
     if _BOOKING_PATTERN.search(text):
         return {"intent": "BOOKING_INTENT", "confidence": 0.95}
 
-    if _HOSPITAL_INFO_PATTERN.search(text):
-        return {"intent": "HOSPITAL_INFO", "confidence": 0.95}
-
     if _PROFILE_PATTERN.search(text):
         return {"intent": "PROFILE_QUERY", "confidence": 0.95}
+
+    if _DIRECT_ACTION_PATTERN.search(text):
+        return {"intent": "DIRECT_ACTION", "confidence": 0.95}
+
+    if _HOSPITAL_INFO_PATTERN.search(text):
+        return {"intent": "HOSPITAL_INFO", "confidence": 0.95}
 
     # Chitchat uses fullmatch-style (anchored) so it only fires on pure greetings
     if _CHITCHAT_PATTERN.match(text):

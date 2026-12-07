@@ -41,7 +41,7 @@ from services.otp_service import (
 _jwt_fallback = "medcare-secure-jwt-secret-key-2026"
 if settings.ENV == "production" and not os.getenv("JWT_SECRET"):
     print("WARNING: JWT_SECRET environment variable is not set in production! Using fallback JWT secret.")
-JWT_SECRET = os.getenv("JWT_SECRET", _jwt_fallback)
+JWT_SECRET = os.getenv("JWT_SECRET") or _jwt_fallback
 if JWT_SECRET == _jwt_fallback:
     print("WARNING: Using fallback JWT secret. Set JWT_SECRET env var for production.")
 JWT_ALGORITHM = "HS256"
@@ -158,9 +158,20 @@ async def global_exception_handler(request: Request, exc: Exception):
 
 
 # ── Token Management Helpers ──────────────────────────────────────────
+def _is_secure_request(request: Optional[Request] = None) -> bool:
+    """Determine whether cookies should carry the Secure attribute."""
+    if settings.COOKIE_SECURE or os.getenv("VERCEL") or os.getenv("AWS_LAMBDA_FUNCTION_NAME"):
+        return True
+    if request is not None:
+        fwd_proto = (request.headers.get("X-Forwarded-Proto") or "").lower()
+        if fwd_proto == "https" or str(request.url.scheme).lower() == "https":
+            return True
+    return False
+
+
 def create_tokens(patient_uid: str):
     """Generate short-lived access token and longer-lived refresh token."""
-    access_exp = datetime.utcnow() + timedelta(minutes=15)
+    access_exp = datetime.utcnow() + timedelta(minutes=60)
     access_payload = {"sub": patient_uid, "exp": access_exp, "type": "access"}
     access_token = jwt.encode(access_payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
 
@@ -171,94 +182,141 @@ def create_tokens(patient_uid: str):
     return access_token, refresh_token
 
 
-def get_authenticated_patient_uid(request: Request, response: Optional[Response] = None) -> str | None:
-    """Retrieve verified patient UID from AccessToken cookie (or silent renew with cookie rotation)."""
-    access_token = request.cookies.get("AccessToken")
+def _extract_bearer_token(request: Request) -> Optional[str]:
+    """Extract a Bearer JWT from the Authorization header if present."""
+    auth_header = (request.headers.get("Authorization") or "").strip()
+    if auth_header.lower().startswith("bearer "):
+        tok = auth_header[7:].strip()
+        if tok and tok.lower() not in ("null", "undefined", "none"):
+            return tok
+    return None
 
+
+def get_authenticated_patient_uid_with_source(
+    request: Request, response: Optional[Response] = None
+) -> tuple[Optional[str], str]:
+    """Retrieve verified patient UID from Authorization Bearer header or HttpOnly cookies."""
+    # 1. Check Authorization: Bearer <token> header (resilient across WebViews/Strict-cookie browsers)
+    bearer_token = _extract_bearer_token(request)
+    if bearer_token:
+        try:
+            payload = jwt.decode(bearer_token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+            tok_type = payload.get("type")
+            sub = payload.get("sub")
+            if sub and tok_type == "access":
+                if response is not None and not request.cookies.get("AccessToken"):
+                    new_access, new_refresh = create_tokens(sub)
+                    set_jwt_cookies(response, new_access, new_refresh, request)
+                return sub, "bearer_access"
+            if sub and tok_type == "refresh":
+                if response is not None:
+                    new_access, new_refresh = create_tokens(sub)
+                    set_jwt_cookies(response, new_access, new_refresh, request)
+                return sub, "bearer_refresh"
+        except jwt.ExpiredSignatureError:
+            pass
+        except Exception as e:
+            print(f"[AUTH WARNING] Bearer JWT decode failed: {type(e).__name__}")
+
+    # 2. Check HttpOnly AccessToken cookie
+    access_token = request.cookies.get("AccessToken")
     if access_token:
         try:
             payload = jwt.decode(access_token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
-            if payload.get("type") == "access":
-                return payload.get("sub")
+            if payload.get("type") == "access" and payload.get("sub"):
+                return payload.get("sub"), "cookie_access"
         except jwt.ExpiredSignatureError:
             pass
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[AUTH WARNING] AccessToken cookie decode failed: {type(e).__name__}")
 
-    # Fallback to RefreshToken for silent renewal
-    refresh_token = request.cookies.get("RefreshToken")
+    # 3. Fallback to HttpOnly RefreshToken cookie (or X-Refresh-Token header) for silent renewal
+    refresh_token = request.cookies.get("RefreshToken") or (request.headers.get("X-Refresh-Token") or "").strip()
     if refresh_token:
         try:
             payload = jwt.decode(refresh_token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
-            if payload.get("type") == "refresh":
+            if payload.get("type") == "refresh" and payload.get("sub"):
                 sub = payload.get("sub")
-                if sub and response is not None:
+                if response is not None:
                     new_access, new_refresh = create_tokens(sub)
-                    set_jwt_cookies(response, new_access, new_refresh)
-                return sub
-        except Exception:
-            pass
-    return None
+                    set_jwt_cookies(response, new_access, new_refresh, request)
+                return sub, "refresh_renew"
+        except Exception as e:
+            print(f"[AUTH WARNING] RefreshToken decode failed: {type(e).__name__}")
+
+    return None, "none"
+
+
+def get_authenticated_patient_uid(request: Request, response: Optional[Response] = None) -> str | None:
+    """Retrieve verified patient UID from Bearer header or AccessToken/RefreshToken cookies."""
+    uid, _ = get_authenticated_patient_uid_with_source(request, response)
+    return uid
 
 
 def create_profile_selection_token(verified_phone: str) -> str:
     """Create a short-lived signed JWT proving ownership of a verified mobile number for multi-profile selection."""
-    exp = datetime.utcnow() + timedelta(minutes=5)
+    exp = datetime.utcnow() + timedelta(minutes=10)
     payload = {"sub": verified_phone, "exp": exp, "type": "profile_select"}
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
 
 
-def set_profile_selection_cookie(response: Response, token: str):
+def set_profile_selection_cookie(response: Response, token: str, request: Optional[Request] = None):
     """Set short-lived HttpOnly cookie authorizing selection of family profiles under the verified phone."""
     response.set_cookie(
         key="ProfileSelectionToken",
         value=token,
         httponly=True,
-        secure=settings.COOKIE_SECURE,
-        samesite="strict",
+        secure=_is_secure_request(request),
+        samesite="lax",
         path="/",
-        max_age=300  # 5 minutes
+        max_age=600  # 10 minutes
     )
 
 
 def get_verified_selection_phone(request: Request, db) -> Optional[str]:
-    """Extract the verified phone number from ProfileSelectionToken cookie (or active authenticated session)."""
-    sel_token = request.cookies.get("ProfileSelectionToken")
-    if sel_token:
-        try:
-            payload = jwt.decode(sel_token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
-            if payload.get("type") == "profile_select" and payload.get("sub"):
-                return normalize_phone_number(str(payload["sub"]))
-        except Exception:
-            pass
+    """Extract the verified phone number from ProfileSelectionToken header/cookie (or active authenticated session)."""
+    candidates = [
+        (request.headers.get("X-Profile-Selection-Token") or "").strip(),
+        request.cookies.get("ProfileSelectionToken") or "",
+        _extract_bearer_token(request) or "",
+    ]
+    for sel_token in candidates:
+        if sel_token:
+            try:
+                payload = jwt.decode(sel_token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+                if payload.get("type") == "profile_select" and payload.get("sub"):
+                    return normalize_phone_number(str(payload["sub"]))
+            except Exception:
+                pass
 
     # Also allow switching between family profiles if already signed into a profile with that phone
     auth_uid = get_authenticated_patient_uid(request)
     if auth_uid:
-        current_pat = db.query(Patient).filter(Patient.id == auth_uid).first()
+        from services.serverless_store import rehydrate_patient_by_uid
+        current_pat = rehydrate_patient_by_uid(db, auth_uid)
         if current_pat and current_pat.phone:
             return normalize_phone_number(decrypt_value(current_pat.phone))
     return None
 
 
-def set_jwt_cookies(response: Response, access_token: str, refresh_token: str):
-    """Set access and refresh tokens in HttpOnly, SameSite=Strict cookies."""
-    _secure = settings.COOKIE_SECURE
+def set_jwt_cookies(response: Response, access_token: str, refresh_token: str, request: Optional[Request] = None):
+    """Set access and refresh tokens in HttpOnly, SameSite=Lax cookies."""
+    _secure = _is_secure_request(request)
     response.set_cookie(
         key="AccessToken",
         value=access_token,
         httponly=True,
         secure=_secure,
-        samesite="strict",
+        samesite="lax",
         path="/",
-        max_age=900  # 15 minutes
+        max_age=3600  # 60 minutes
     )
     response.set_cookie(
         key="RefreshToken",
         value=refresh_token,
         httponly=True,
         secure=_secure,
-        samesite="strict",
+        samesite="lax",
         path="/",
         max_age=604800  # 7 days
     )
@@ -320,6 +378,13 @@ class TelegramAuthVerifyRequest(BaseModel):
 async def chat(request: ChatRequest, req_raw: Request, response: Response):
     """Main conversational endpoint serving token-by-token streaming events."""
     global agent_graph
+    from langchain_core.messages import AIMessage
+    from services.auth_context import set_current_auth_uid, reset_current_auth_uid
+    from services.serverless_store import (
+        rehydrate_patient_by_uid,
+        load_chat_history_from_redis,
+        save_chat_turn_to_redis,
+    )
 
     response.headers["Cache-Control"] = "no-store"
 
@@ -332,20 +397,47 @@ async def chat(request: ChatRequest, req_raw: Request, response: Response):
 
     session_id = request.session_id or str(uuid.uuid4())
     req_id = str(uuid.uuid4())
-    auth_uid = get_authenticated_patient_uid(req_raw, response)
+    auth_uid, auth_source = get_authenticated_patient_uid_with_source(req_raw, response)
     scoped_thread_id = f"{auth_uid or 'guest'}:{session_id}"
-    
+    client_ip = req_raw.client.host if req_raw.client else "unknown"
+
+    # Ensure authenticated patient exists on ephemeral serverless DB worker
+    if auth_uid:
+        _db_check = get_db()
+        try:
+            rehydrate_patient_by_uid(_db_check, auth_uid)
+        except Exception as _re:
+            print(f"[CHAT REHYDRATE WARNING] {_re}")
+        finally:
+            _db_check.close()
+
     log_audit_event(
         request_id=req_id,
         action="CHAT_QUERY",
         status="SUCCESS",
         patient_uid=auth_uid,
-        ip_address=req_raw.client.host,
+        ip_address=client_ip,
         user_agent=req_raw.headers.get("User-Agent"),
-        details=f"Chat query: '{request.message[:30]}...'"
+        details=f"Chat query (auth={auth_source}): '{request.message[:30]}...'"
     )
 
+    def _extract_text_content(val) -> str:
+        if not val:
+            return ""
+        if isinstance(val, str):
+            return val
+        if isinstance(val, list):
+            parts = []
+            for block in val:
+                if isinstance(block, dict):
+                    parts.append(str(block.get("text", "")))
+                else:
+                    parts.append(str(block))
+            return "".join(parts)
+        return str(val)
+
     async def event_generator():
+        auth_ctx_token = set_current_auth_uid(auth_uid)
         config = {
             "configurable": {"thread_id": scoped_thread_id},
             "recursion_limit": 25
@@ -356,7 +448,7 @@ async def chat(request: ChatRequest, req_raw: Request, response: Response):
 
         try:
             # Yield initial metadata
-            yield f"data: {json.dumps({'type': 'session', 'session_id': session_id, 'patient_id': auth_uid or ''})}\n\n"
+            yield f"data: {json.dumps({'type': 'session', 'session_id': session_id, 'patient_id': auth_uid or '', 'auth_source': auth_source})}\n\n"
 
             # ── 0. Semantic Cache Fast-Path (<10ms) ───────────────────
             from knowledge.cache import get_response_cache, set_response_cache
@@ -377,17 +469,42 @@ async def chat(request: ChatRequest, req_raw: Request, response: Response):
             REQUEST_TIMEOUT_SECONDS = 90
             tools_have_run = False
             is_tool_call_turn = False
+            turn_streamed = False
 
             # Intent classification check to stream zero-tool queries immediately
             from agent.intent_classifier import classify_intent
             classified_info = classify_intent(user_message)
-            zero_tool_intent = classified_info.get("intent") in ("CHITCHAT", "DIRECT_ACTION", "OUT_OF_DOMAIN", "HOSPITAL_INFO")
+            zero_tool_intents = ("CHITCHAT", "OUT_OF_DOMAIN", "HOSPITAL_INFO")
+            if not auth_uid:
+                zero_tool_intents = ("CHITCHAT", "DIRECT_ACTION", "OUT_OF_DOMAIN", "HOSPITAL_INFO")
+            zero_tool_intent = classified_info.get("intent") in zero_tool_intents
+
+            # Rehydrate prior conversation turns from Redis if MemorySaver is cold on serverless
+            input_messages = []
+            is_serverless_env = bool(os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
+            if is_serverless_env:
+                try:
+                    existing_snap = await active_graph.aget_state(config)
+                    existing_msgs = (existing_snap.values or {}).get("messages", []) if existing_snap else []
+                    if not existing_msgs:
+                        prior_turns = load_chat_history_from_redis(scoped_thread_id)
+                        for turn in prior_turns:
+                            role = turn.get("role")
+                            content = turn.get("content", "")
+                            if role == "user" and content:
+                                input_messages.append(HumanMessage(content=content))
+                            elif role == "assistant" and content:
+                                input_messages.append(AIMessage(content=content))
+                except Exception as hist_err:
+                    print(f"[CHAT HISTORY REHYDRATE WARNING] {hist_err}")
+
+            input_messages.append(HumanMessage(content=user_message))
 
             try:
                 # Wrap astream_events with timeout-protected async iterator
                 stream_iter = active_graph.astream_events(
                     {
-                        "messages": [HumanMessage(content=user_message)],
+                        "messages": input_messages,
                         "authenticated_patient_uid": auth_uid
                     },
                     config=config,
@@ -405,6 +522,7 @@ async def chat(request: ChatRequest, req_raw: Request, response: Response):
                     if evt_name == "on_chat_model_start":
                         run_text_buffer = []
                         is_tool_call_turn = False
+                        turn_streamed = False
                         yield ": keepalive\n\n"
 
                     elif evt_name == "on_chat_model_stream":
@@ -413,9 +531,7 @@ async def chat(request: ChatRequest, req_raw: Request, response: Response):
                             is_tool_call_turn = True
                             continue
 
-                        text_chunk = chunk.content
-                        if isinstance(text_chunk, list):
-                            text_chunk = "".join([b.get("text", "") if isinstance(b, dict) else str(b) for b in text_chunk])
+                        text_chunk = _extract_text_content(chunk.content)
 
                         if text_chunk and not is_tool_call_turn:
                             run_text_buffer.append(text_chunk)
@@ -425,6 +541,7 @@ async def chat(request: ChatRequest, req_raw: Request, response: Response):
                                     t_first_token = time.perf_counter()
                                     ttft_ms = (t_first_token - t_request_start) * 1000
                                     print(f"[PERF REALTIME STREAM] TTFT: {ttft_ms:.0f}ms")
+                                turn_streamed = True
                                 accumulated_full_text.append(text_chunk)
                                 yield f"data: {json.dumps({'type': 'content', 'text': text_chunk})}\n\n"
 
@@ -440,10 +557,10 @@ async def chat(request: ChatRequest, req_raw: Request, response: Response):
                         else:
                             final_text = "".join(run_text_buffer)
                             if not final_text and output and hasattr(output, "content") and output.content:
-                                final_text = output.content if isinstance(output.content, str) else str(output.content)
+                                final_text = _extract_text_content(output.content)
 
-                            # If tokens were not streamed chunk-by-chunk, emit final_text now
-                            if not accumulated_full_text and final_text:
+                            # If tokens were not streamed chunk-by-chunk for this turn, emit final_text now
+                            if not turn_streamed and final_text:
                                 if t_first_token is None:
                                     t_first_token = time.perf_counter()
                                     ttft_ms = (t_first_token - t_request_start) * 1000
@@ -457,6 +574,11 @@ async def chat(request: ChatRequest, req_raw: Request, response: Response):
                                     set_response_cache(user_message, complete_resp_str, patient_uid=auth_uid or "guest")
                                 except Exception as ce:
                                     print(f"[CACHE WARNING] Failed to cache response: {ce}")
+                                if is_serverless_env:
+                                    try:
+                                        save_chat_turn_to_redis(scoped_thread_id, user_message, complete_resp_str)
+                                    except Exception as he:
+                                        print(f"[CHAT HISTORY SAVE WARNING] {he}")
                             run_text_buffer = []
 
                     elif evt_name == "on_tool_start":
@@ -489,8 +611,22 @@ async def chat(request: ChatRequest, req_raw: Request, response: Response):
         except Exception as e:
             print(f"[STREAM ERROR] {e}")
             yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
+        finally:
+            reset_current_auth_uid(auth_ctx_token)
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    stream_resp = StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "X-Accel-Buffering": "no",
+        },
+    )
+    # Preserve any refreshed Set-Cookie headers from silent token renewal
+    for header_name, header_val in response.raw_headers:
+        if header_name.lower() == b"set-cookie":
+            stream_resp.raw_headers.append((header_name, header_val))
+    return stream_resp
 
 
 def normalize_dob(dob_str: str) -> str:
@@ -566,8 +702,10 @@ async def login_patient(req: LoginRequest, req_raw: Request, response: Response)
 
 @app.post("/api/patients/select-profile")
 async def select_patient_profile(req: SelectProfileRequest, response: Response, req_raw: Request):
-    """Issue secure session cookies for a chosen family profile ONLY after verified phone ownership."""
+    """Issue secure session cookies and Bearer JWT for a chosen family profile ONLY after verified phone ownership."""
+    from services.serverless_store import rehydrate_patient_by_uid, save_patient_profile_to_redis
     response.headers["Cache-Control"] = "no-store"
+    client_ip = req_raw.client.host if req_raw.client else "unknown"
     db = get_db()
     try:
         verified_phone = get_verified_selection_phone(req_raw, db)
@@ -577,7 +715,7 @@ async def select_patient_profile(req: SelectProfileRequest, response: Response, 
                 detail="Phone verification required before selecting a family profile. Please verify your OTP first."
             )
 
-        patient = db.query(Patient).filter(Patient.id == req.patient_uid.strip()).first()
+        patient = rehydrate_patient_by_uid(db, req.patient_uid.strip())
         if not patient:
             raise HTTPException(status_code=404, detail="Selected profile not found.")
 
@@ -589,14 +727,15 @@ async def select_patient_profile(req: SelectProfileRequest, response: Response, 
                 action="SELECT_PROFILE",
                 status="FAILED",
                 patient_uid=patient.id,
-                ip_address=req_raw.client.host,
+                ip_address=client_ip,
                 user_agent=req_raw.headers.get("User-Agent"),
                 details=f"Unauthorized attempt to select profile {patient.id} from phone {verified_phone}."
             )
             raise HTTPException(status_code=403, detail="Unauthorized to access this patient profile.")
 
+        save_patient_profile_to_redis(patient, plain_phone=verified_phone)
         access_token, refresh_token = create_tokens(patient.id)
-        set_jwt_cookies(response, access_token, refresh_token)
+        set_jwt_cookies(response, access_token, refresh_token, req_raw)
         response.delete_cookie(key="ProfileSelectionToken", path="/")
 
         log_audit_event(
@@ -604,7 +743,7 @@ async def select_patient_profile(req: SelectProfileRequest, response: Response, 
             action="SELECT_PROFILE",
             status="SUCCESS",
             patient_uid=patient.id,
-            ip_address=req_raw.client.host,
+            ip_address=client_ip,
             user_agent=req_raw.headers.get("User-Agent"),
             details=f"Patient {patient.name} ({patient.id}) active in session."
         )
@@ -612,7 +751,9 @@ async def select_patient_profile(req: SelectProfileRequest, response: Response, 
         return {
             "success": True,
             "patient_uid": patient.id,
-            "name": patient.name
+            "name": patient.name,
+            "access_token": access_token,
+            "refresh_token": refresh_token,
         }
     finally:
         db.close()
@@ -638,6 +779,13 @@ async def initiate_telegram_auth(req: TelegramAuthInitiateRequest, req_raw: Requ
             raise HTTPException(status_code=400, detail="Please enter a valid 10-digit registered mobile number.")
 
         if req.flow == "login":
+            # Rehydrate any Redis-persisted profiles for this phone on cold serverless containers
+            try:
+                from services.serverless_store import rehydrate_patients_by_phone
+                rehydrate_patients_by_phone(db, target_phone)
+            except Exception as rh_err:
+                print(f"[AUTH LOGIN REHYDRATE WARNING] {rh_err}")
+
             # Check if any patient exists with this phone or UID
             patient = None
             try:
@@ -773,8 +921,19 @@ async def verify_telegram_auth(req: TelegramAuthVerifyRequest, req_raw: Request,
     # Trust phone from the server-side verified session payload first
     verified_phone = normalize_phone_number(p_data.get("phone", "") or req.phone or "")
 
+    from services.serverless_store import (
+        rehydrate_patients_by_phone,
+        save_patient_profile_to_redis,
+    )
+
     db = get_db()
     try:
+        # Ensure any Redis-persisted profiles for this verified phone exist in this container's DB
+        try:
+            rehydrate_patients_by_phone(db, verified_phone)
+        except Exception as rh_err:
+            print(f"[VERIFY REHYDRATE WARNING] {rh_err}")
+
         # ── REGISTRATION FLOW ─────────────────────────────────────────
         if flow == "register":
             reg_name = p_data.get("name") or (req.name or "").strip() or "Valued Patient"
@@ -818,9 +977,10 @@ async def verify_telegram_auth(req: TelegramAuthVerifyRequest, req_raw: Request,
                 db.add(patient)
                 db.commit()
 
+            save_patient_profile_to_redis(patient, plain_phone=verified_phone)
             clear_account_attempts(db, patient)
             access_token, refresh_token = create_tokens(patient.id)
-            set_jwt_cookies(response, access_token, refresh_token)
+            set_jwt_cookies(response, access_token, refresh_token, req_raw)
 
             log_audit_event(
                 request_id=req_id,
@@ -836,13 +996,24 @@ async def verify_telegram_auth(req: TelegramAuthVerifyRequest, req_raw: Request,
                 "success": True,
                 "patient_uid": patient.id,
                 "name": patient.name,
-                "dob": reg_dob
+                "dob": reg_dob,
+                "access_token": access_token,
+                "refresh_token": refresh_token,
             }
 
         # ── SIGN IN FLOW (With Multi-Profile Family Support) ────────────
         elif flow == "login":
             target_phone = verified_phone
             target_uid = (p_data.get("patient_uid") or "").strip().lower()
+
+            # Auto-ensure admin profile exists on cold container
+            admin_phone = normalize_phone_number(getattr(settings, "ADMIN_PHONE", "6398023059"))
+            if target_phone == admin_phone:
+                try:
+                    from database.setup import _ensure_admin_patient
+                    _ensure_admin_patient(db)
+                except Exception:
+                    pass
 
             all_patients = db.query(Patient).all()
             matching_patients = []
@@ -862,12 +1033,15 @@ async def verify_telegram_auth(req: TelegramAuthVerifyRequest, req_raw: Request,
             if not matching_patients:
                 raise HTTPException(status_code=404, detail="No patient profile found for this mobile number.")
 
+            for mp in matching_patients:
+                save_patient_profile_to_redis(mp, plain_phone=target_phone)
+
             # If only 1 profile: Log in directly
             if len(matching_patients) == 1:
                 patient = matching_patients[0]
                 clear_account_attempts(db, patient)
                 access_token, refresh_token = create_tokens(patient.id)
-                set_jwt_cookies(response, access_token, refresh_token)
+                set_jwt_cookies(response, access_token, refresh_token, req_raw)
 
                 log_audit_event(
                     request_id=req_id,
@@ -883,12 +1057,14 @@ async def verify_telegram_auth(req: TelegramAuthVerifyRequest, req_raw: Request,
                     "success": True,
                     "multiple_profiles": False,
                     "patient_uid": patient.id,
-                    "name": patient.name
+                    "name": patient.name,
+                    "access_token": access_token,
+                    "refresh_token": refresh_token,
                 }
 
-            # Multiple family profiles exist on this phone: Issue signed ProfileSelectionToken cookie
+            # Multiple family profiles exist on this phone: Issue signed ProfileSelectionToken cookie & header token
             sel_token = create_profile_selection_token(target_phone)
-            set_profile_selection_cookie(response, sel_token)
+            set_profile_selection_cookie(response, sel_token, req_raw)
 
             profiles = []
             for p in matching_patients:
@@ -904,7 +1080,8 @@ async def verify_telegram_auth(req: TelegramAuthVerifyRequest, req_raw: Request,
                 "success": True,
                 "multiple_profiles": True,
                 "phone": target_phone,
-                "profiles": profiles
+                "profiles": profiles,
+                "profile_selection_token": sel_token,
             }
     finally:
         db.close()
@@ -1063,6 +1240,7 @@ async def logout_patient(response: Response, req_raw: Request):
     """Log out patient, clearing cookies."""
     response.headers["Cache-Control"] = "no-store"
     auth_uid = get_authenticated_patient_uid(req_raw)
+    client_ip = req_raw.client.host if req_raw.client else "unknown"
     
     # Audit log
     log_audit_event(
@@ -1070,7 +1248,7 @@ async def logout_patient(response: Response, req_raw: Request):
         action="LOGOUT",
         status="SUCCESS",
         patient_uid=auth_uid,
-        ip_address=req_raw.client.host,
+        ip_address=client_ip,
         user_agent=req_raw.headers.get("User-Agent")
     )
 
@@ -1080,20 +1258,41 @@ async def logout_patient(response: Response, req_raw: Request):
     return {"success": True, "message": "Logged out successfully"}
 
 
+@app.get("/api/auth/status")
+async def auth_session_status(request: Request, response: Response):
+    """Lightweight diagnostic check of current authentication state (cookie or Bearer)."""
+    response.headers["Cache-Control"] = "no-store"
+    uid, source = get_authenticated_patient_uid_with_source(request, response)
+    return {
+        "authenticated": bool(uid),
+        "auth_source": source,
+        "patient_uid": uid or "",
+        "has_access_cookie": bool(request.cookies.get("AccessToken")),
+        "has_refresh_cookie": bool(request.cookies.get("RefreshToken")),
+        "has_bearer_header": bool(_extract_bearer_token(request)),
+    }
+
+
 @app.get("/api/patients/me")
 async def get_current_patient_profile(request: Request, response: Response):
     """Retrieve details of the currently authenticated patient."""
+    from services.serverless_store import rehydrate_patient_by_uid, save_patient_profile_to_redis
     response.headers["Cache-Control"] = "no-store"
     patient_uid = get_authenticated_patient_uid(request, response)
+    client_ip = request.client.host if request.client else "unknown"
     
     if not patient_uid:
         raise HTTPException(status_code=401, detail="Not authenticated.")
 
     db = get_db()
     try:
-        patient = db.query(Patient).filter(Patient.id == patient_uid).first()
+        patient = rehydrate_patient_by_uid(db, patient_uid)
         if not patient:
             raise HTTPException(status_code=404, detail="Patient profile not found.")
+
+        save_patient_profile_to_redis(patient)
+        access_token, refresh_token = create_tokens(patient.id)
+        set_jwt_cookies(response, access_token, refresh_token, request)
 
         # Log audit log
         log_audit_event(
@@ -1101,13 +1300,15 @@ async def get_current_patient_profile(request: Request, response: Response):
             action="VIEW_PROFILE",
             status="SUCCESS",
             patient_uid=patient_uid,
-            ip_address=request.client.host,
+            ip_address=client_ip,
             user_agent=request.headers.get("User-Agent"),
             resource=f"patients/{patient_uid}"
         )
 
         return {
             "success": True,
+            "access_token": access_token,
+            "refresh_token": refresh_token,
             "patient": {
                 "patient_uid": patient.id,
                 "name": patient.name,

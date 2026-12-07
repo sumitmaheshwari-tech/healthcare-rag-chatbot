@@ -165,16 +165,17 @@ async def agent_node(state, config, primary_llm, tools):
     if first_human_idx != -1:
         trimmed_messages = trimmed_messages[first_human_idx:]
 
-    # Dynamic System Prompt injection based on Auth state
-    auth_uid = state.get("authenticated_patient_uid")
+    # Dynamic System Prompt injection based on Auth state (with ContextVar fallback)
+    from services.auth_context import get_current_auth_uid
+    auth_uid = state.get("authenticated_patient_uid") or get_current_auth_uid()
     if auth_uid:
         auth_ctx = (
             f"\n\n=== ACTIVE SESSION — AUTHENTICATED PATIENT ===\n"
             f"IMPORTANT: This patient IS logged in and verified. Their Patient UID is '{auth_uid}'.\n"
             f"You MUST use tools to answer their questions about their profile, appointments, bills, and medical history.\n"
             f"DO NOT refuse or say they are not authorized. They ARE authorized.\n"
-            f"DO NOT tell them to login or register. They are ALREADY logged in.\n"
-            f"When calling tools, always pass patient_id='{auth_uid}'.\n"
+            f"DO NOT call them an anonymous guest and DO NOT tell them to login or register. They are ALREADY logged in.\n"
+            f"When calling tools, pass patient_id='{auth_uid}' (the backend also automatically binds this verified UID).\n"
         )
     else:
         auth_ctx = (
@@ -223,12 +224,19 @@ async def agent_node(state, config, primary_llm, tools):
                 "to receive their 6-digit authorization code from @Medcare_Secure_Auth_bot on Telegram."
             )
     elif classified_intent == "DIRECT_ACTION":
-        intent_directive = (
-            "\n\nIMPORTANT: The user wants to login, register, or verify their account. DO NOT call any tools. "
-            "Politely guide them to click the 'Sign In' or 'Register' button in the top header. "
-            "Explain that clicking the button will open our official Telegram bot (@Medcare_Secure_Auth_bot) "
-            "to generate their secure 6-digit verification token."
-        )
+        if auth_uid:
+            intent_directive = (
+                f"\n\nIMPORTANT: The patient is ALREADY signed in and verified with Patient UID '{auth_uid}'. "
+                f"Do NOT ask them to sign in or register again. Confirm that they are signed in and immediately "
+                f"assist with any appointment booking, schedule lookup, or profile request using the appropriate tools."
+            )
+        else:
+            intent_directive = (
+                "\n\nIMPORTANT: The user wants to login, register, or verify their account. DO NOT call any tools. "
+                "Politely guide them to click the 'Sign In' or 'Register' button in the top header. "
+                "Explain that clicking the button will open our official Telegram bot (@Medcare_Secure_Auth_bot) "
+                "to generate their secure 6-digit verification token."
+            )
     elif classified_intent == "HOSPITAL_INFO":
         intent_directive = (
             "\n\nIMPORTANT: The user is asking about hospital departments, doctors, facilities, or services. "
@@ -319,8 +327,9 @@ async def agent_node(state, config, primary_llm, tools):
             continue
 
         try:
-            # Skip tool binding overhead for intents that never call tools
-            if classified_intent in ("CHITCHAT", "DIRECT_ACTION", "OUT_OF_DOMAIN"):
+            # Skip tool binding overhead only for intents that never call tools
+            no_tool_intents = ("CHITCHAT", "OUT_OF_DOMAIN") if auth_uid else ("CHITCHAT", "DIRECT_ACTION", "OUT_OF_DOMAIN")
+            if classified_intent in no_tool_intents:
                 llm_with_tools = llm
             else:
                 llm_with_tools = llm.bind_tools(tools)

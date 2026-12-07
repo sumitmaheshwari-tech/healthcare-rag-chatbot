@@ -104,13 +104,60 @@ function generateSessionId() {
     return 'sess-' + Date.now() + '-' + Math.random().toString(36).substring(2, 11);
 }
 
+function getStoredAccessToken() {
+    try { return sessionStorage.getItem('medcare_access_token') || ''; } catch (e) { return ''; }
+}
+
+function getStoredRefreshToken() {
+    try { return sessionStorage.getItem('medcare_refresh_token') || ''; } catch (e) { return ''; }
+}
+
+function getStoredProfileSelectToken() {
+    try { return sessionStorage.getItem('medcare_profile_select_token') || ''; } catch (e) { return ''; }
+}
+
+function setStoredTokens(accessToken, refreshToken) {
+    try {
+        if (accessToken) sessionStorage.setItem('medcare_access_token', accessToken);
+        if (refreshToken) sessionStorage.setItem('medcare_refresh_token', refreshToken);
+    } catch (e) {}
+}
+
+function setStoredProfileSelectToken(token) {
+    try {
+        if (token) sessionStorage.setItem('medcare_profile_select_token', token);
+        else sessionStorage.removeItem('medcare_profile_select_token');
+    } catch (e) {}
+}
+
+function clearStoredTokens() {
+    try {
+        sessionStorage.removeItem('medcare_access_token');
+        sessionStorage.removeItem('medcare_refresh_token');
+        sessionStorage.removeItem('medcare_profile_select_token');
+    } catch (e) {}
+}
+
+function getAuthHeaders(extra = {}) {
+    const headers = Object.assign({}, extra);
+    const at = getStoredAccessToken();
+    const rt = getStoredRefreshToken();
+    if (at) headers['Authorization'] = `Bearer ${at}`;
+    if (rt) headers['X-Refresh-Token'] = rt;
+    return headers;
+}
+
 async function checkAuthSession() {
     try {
         const res = await fetch(`${API_BASE}/api/patients/me`, {
+            headers: getAuthHeaders(),
             credentials: 'include'
         });
         if (res.ok) {
             const data = await res.json();
+            if (data.access_token || data.refresh_token) {
+                setStoredTokens(data.access_token, data.refresh_token);
+            }
             if (data.success && data.patient) {
                 loginPatient(data.patient);
                 return;
@@ -143,7 +190,7 @@ async function sendMessage(text) {
     try {
         const res = await fetch(`${API_BASE}/api/chat`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
             credentials: 'include',
             body: JSON.stringify({
                 message: text,
@@ -197,6 +244,9 @@ async function sendMessage(text) {
 
                 if (event.type === 'session') {
                     sessionId = event.session_id || sessionId;
+                    if (!event.patient_id && currentPatientId) {
+                        console.warn('[AUTH SYNC] Backend session reported unauthenticated; refreshing session.');
+                    }
                 } else if (event.type === 'content') {
                     if (!botBubble) {
                         hideTypingIndicator();
@@ -504,9 +554,14 @@ function showFamilyProfileSelector(profiles, phone) {
 
 async function chooseProfile(patientUid, patientName) {
     try {
+        const selectHeaders = getAuthHeaders({ 'Content-Type': 'application/json' });
+        const selTok = getStoredProfileSelectToken();
+        if (selTok) {
+            selectHeaders['X-Profile-Selection-Token'] = selTok;
+        }
         const res = await fetch(`${API_BASE}/api/patients/select-profile`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: selectHeaders,
             credentials: 'include',
             body: JSON.stringify({ patient_uid: patientUid })
         });
@@ -515,6 +570,8 @@ async function chooseProfile(patientUid, patientName) {
             throw new Error(err.detail || 'Failed to select profile.');
         }
         const data = await res.json();
+        setStoredProfileSelectToken('');
+        setStoredTokens(data.access_token, data.refresh_token);
         profileSelectCard.classList.add('hidden');
         loginPatient({
             patient_uid: data.patient_uid,
@@ -675,11 +732,13 @@ function setupAuthFormListeners() {
                 lastVerifiedPhone = phone;
 
                 if (!data.multiple_profiles) {
+                    setStoredTokens(data.access_token, data.refresh_token);
                     loginPatient({
                         patient_uid: data.patient_uid,
                         name: data.name
                     });
                 } else {
+                    setStoredProfileSelectToken(data.profile_selection_token || '');
                     showFamilyProfileSelector(data.profiles, data.phone || phone);
                 }
             } catch (err) {
@@ -795,6 +854,7 @@ function setupAuthFormListeners() {
 
                 const regData = await res.json();
                 lastVerifiedPhone = phone;
+                setStoredTokens(regData.access_token, regData.refresh_token);
 
                 loginPatient({
                     patient_uid: regData.patient_uid,
@@ -877,6 +937,7 @@ function loginPatient(patient) {
 function logoutPatientUI() {
     currentPatientId = '';
     currentPatientName = '';
+    clearStoredTokens();
 
     // 1. Show the full-screen Auth Overlay Gate
     if (authOverlay) {
@@ -908,11 +969,13 @@ async function logoutPatientSession() {
     try {
         await fetch(`${API_BASE}/api/patients/logout`, {
             method: 'POST',
+            headers: getAuthHeaders(),
             credentials: 'include'
         });
     } catch (err) {
         console.error("Logout error:", err);
     }
+    clearStoredTokens();
     logoutPatientUI();
     window.location.reload();
 }

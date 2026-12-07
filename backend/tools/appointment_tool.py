@@ -280,26 +280,29 @@ def check_doctor_availability(doctor_name: str, date: str = "", date_str: str = 
 
 @tool
 def book_appointment(
-    patient_id: str,
     doctor_name: str,
-    state: Annotated[dict, InjectedState],
+    patient_id: str = "",
     date: str = "",
     date_str: str = "",
     time: str = "",
     time_str: str = "",
     reason: str = "General Consultation",
+    state: Annotated[dict, InjectedState] = None,
 ) -> str:
-    """Book an appointment for a patient with a specific doctor or department.
+    """Book an appointment for the authenticated patient with a specific doctor or department.
 
     Args:
-        patient_id: The patient's string UID (e.g. 'pat-a95bc5aa5d29').
         doctor_name: Full or partial name of the doctor (e.g. 'Dr. Rajesh Mehta') or department.
-        date: Appointment date in YYYY-MM-DD format (e.g. '2026-09-05').
+        patient_id: Optional patient UID (automatically bound to the signed-in patient session).
+        date: Appointment date in YYYY-MM-DD format (e.g. '2026-09-05' or 'tomorrow').
         date_str: Appointment date in YYYY-MM-DD format.
         time: Appointment time in HH:MM or 12h format (e.g. '10:00 AM' or '10:00').
         time_str: Appointment time in HH:MM or 12h format.
         reason: Reason for the visit (default: 'General Consultation').
     """
+    from services.auth_context import resolve_tool_patient_uid
+    from services.serverless_store import rehydrate_patient_by_uid, save_appointment_to_redis
+
     target_date_raw = date or date_str
     target_time_raw = time or time_str
     if not target_date_raw or not target_time_raw:
@@ -307,16 +310,17 @@ def book_appointment(
 
     target_time_normalized = _normalize_time(target_time_raw)
 
-    auth_uid = state.get("authenticated_patient_uid") if state else None
-    if not auth_uid or auth_uid != patient_id:
+    effective_uid, auth_err = resolve_tool_patient_uid(state, patient_id)
+    if auth_err or not effective_uid:
         log_audit_event(
             request_id="tool-call",
             action="BOOK_APPOINTMENT",
             status="FAILED",
-            patient_uid=patient_id,
-            details=f"BOLA mismatch: authenticated as {auth_uid}"
+            patient_uid=patient_id or None,
+            details=f"Auth check failed: requested={patient_id}, err={auth_err}"
         )
-        return "I'm sorry, but you must be signed in to book an appointment."
+        return auth_err or "I'm sorry, but you must be signed in to book an appointment."
+    patient_id = effective_uid
 
     db = get_db()
     try:
@@ -465,7 +469,27 @@ def book_appointment(
         if patient_overlap:
             return f"You already have an appointment booked on {target_date.strftime('%B %d, %Y')} at {target_time_raw} (UID: {patient_overlap.appointment_uid})."
 
-        patient = db.query(Patient).filter(Patient.id == patient_id).first()
+        patient = rehydrate_patient_by_uid(db, patient_id)
+        if not patient:
+            try:
+                patient = Patient(
+                    id=patient_id,
+                    name="Verified Patient",
+                    dob="",
+                    age=0,
+                    gender="Unknown",
+                    phone="",
+                    email="",
+                    address="",
+                    blood_group="",
+                    emergency_contact="",
+                )
+                db.add(patient)
+                db.commit()
+                db.refresh(patient)
+            except Exception:
+                db.rollback()
+                patient = db.query(Patient).filter(Patient.id == patient_id).first()
         patient_name = patient.name if patient else "Patient"
         patient_phone = decrypt_value(patient.phone) if (patient and patient.phone) else "N/A"
 
@@ -540,6 +564,22 @@ def book_appointment(
             details=f"Appointment {appt.appointment_uid} booked with {doctor.name} on {target_date} at {target_time_normalized}."
         )
 
+        # Mirror appointment to Upstash Redis for cross-container serverless persistence
+        try:
+            save_appointment_to_redis(patient_id, {
+                "appointment_uid": appt.appointment_uid,
+                "doctor_name": doctor.name,
+                "department": doctor.department.name if doctor.department else "General",
+                "date": target_date.strftime("%Y-%m-%d"),
+                "time": target_time_normalized,
+                "status": "booked",
+                "reason": reason,
+                "fee": float(doctor.consultation_fee or 0),
+                "invoice_number": bill_no,
+            })
+        except Exception as _rerr:
+            print(f"[BOOKING REDIS MIRROR WARNING] {_rerr}")
+
         try:
             from services.telegram_auth_service import send_telegram_booking_alert
             send_telegram_booking_alert({
@@ -592,28 +632,30 @@ def book_appointment(
 
 @tool
 def cancel_appointment(
-    patient_id: str,
     appointment_id: str,
-    state: Annotated[dict, InjectedState],
-    reason: str = "Patient Request"
+    patient_id: str = "",
+    reason: str = "Patient Request",
+    state: Annotated[dict, InjectedState] = None,
 ) -> str:
     """Cancel an existing appointment.
 
     Args:
-        patient_id: The patient's string UID.
         appointment_id: The appointment ID or UID to cancel (e.g. 'appt-12345678' or '1').
+        patient_id: Optional patient UID (automatically bound to the signed-in session).
         reason: Reason for cancellation.
     """
-    auth_uid = state.get("authenticated_patient_uid") if state else None
-    if not auth_uid or auth_uid != patient_id:
+    from services.auth_context import resolve_tool_patient_uid
+    effective_uid, auth_err = resolve_tool_patient_uid(state, patient_id)
+    if auth_err or not effective_uid:
         log_audit_event(
             request_id="tool-call",
             action="CANCEL_APPOINTMENT",
             status="FAILED",
-            patient_uid=patient_id,
-            details=f"BOLA mismatch: authenticated as {auth_uid}"
+            patient_uid=patient_id or None,
+            details=f"Auth check failed: requested={patient_id}, err={auth_err}"
         )
-        return "I'm sorry, but you are not authorized to cancel this appointment."
+        return auth_err or "I'm sorry, but you are not authorized to cancel this appointment."
+    patient_id = effective_uid
 
     db = get_db()
     try:
@@ -667,22 +709,29 @@ def cancel_appointment(
 
 
 @tool
-def get_patient_appointments(patient_id: str, state: Annotated[dict, InjectedState]) -> str:
-    """Retrieve all upcoming and past appointments for a patient.
+def get_patient_appointments(
+    patient_id: str = "",
+    state: Annotated[dict, InjectedState] = None,
+) -> str:
+    """Retrieve all upcoming and past appointments for the authenticated patient.
 
     Args:
-        patient_id: The unique patient UID (e.g. 'pat-a95bc5aa5d29').
+        patient_id: Optional patient UID (automatically bound to the signed-in session).
     """
-    auth_uid = state.get("authenticated_patient_uid") if state else None
-    if not auth_uid or auth_uid != patient_id:
+    from services.auth_context import resolve_tool_patient_uid
+    from services.serverless_store import load_appointments_from_redis
+
+    effective_uid, auth_err = resolve_tool_patient_uid(state, patient_id)
+    if auth_err or not effective_uid:
         log_audit_event(
             request_id="tool-call",
             action="VIEW_APPOINTMENTS",
             status="FAILED",
-            patient_uid=patient_id,
-            details=f"BOLA mismatch: authenticated as {auth_uid}"
+            patient_uid=patient_id or None,
+            details=f"Auth check failed: requested={patient_id}, err={auth_err}"
         )
-        return "I'm sorry, but you are not authorized to view these appointments."
+        return auth_err or "I'm sorry, but you are not authorized to view these appointments."
+    patient_id = effective_uid
 
     db = get_db()
     try:
@@ -693,11 +742,10 @@ def get_patient_appointments(patient_id: str, state: Annotated[dict, InjectedSta
             .all()
         )
 
-        if not appts:
-            return "You have no appointments on record. Would you like to book one?"
-
+        seen_uids = set()
         lines = ["📅 **Your Appointments:**\n"]
         for a in appts:
+            seen_uids.add(a.appointment_uid)
             doc_name = a.doctor.name if a.doctor else "Unknown Doctor"
             dept_name = a.department or (a.doctor.department.name if a.doctor and a.doctor.department else "General")
             st = a.status.value if hasattr(a.status, 'value') else str(a.status)
@@ -716,12 +764,39 @@ def get_patient_appointments(patient_id: str, state: Annotated[dict, InjectedSta
                 f"  Reason: {a.reason or 'Consultation'}\n"
             )
 
+        # Merge any appointments mirrored in Redis from other serverless containers
+        for ra in load_appointments_from_redis(patient_id):
+            ruid = ra.get("appointment_uid")
+            if ruid and ruid not in seen_uids:
+                seen_uids.add(ruid)
+                st = str(ra.get("status", "booked")).lower()
+                status_icon = "🟢" if st == "booked" else ("⚪" if st == "completed" else "🔴")
+                r_date = str(ra.get("date", ""))
+                try:
+                    r_date = datetime.strptime(r_date, "%Y-%m-%d").strftime("%b %d, %Y")
+                except Exception:
+                    pass
+                r_time = str(ra.get("time", ""))
+                try:
+                    r_time = datetime.strptime(r_time, "%H:%M").strftime("%I:%M %p").lstrip("0")
+                except Exception:
+                    pass
+                lines.append(
+                    f"• {status_icon} **{r_date}** at **{r_time}**\n"
+                    f"  Doctor: **{ra.get('doctor_name', 'Doctor')}** ({ra.get('department', 'General')})\n"
+                    f"  UID: `{ruid}` | Status: **{st.upper()}**\n"
+                    f"  Reason: {ra.get('reason') or 'Consultation'}\n"
+                )
+
+        if len(seen_uids) == 0:
+            return "You have no appointments on record. Would you like to book one?"
+
         log_audit_event(
             request_id="tool-call",
             action="VIEW_APPOINTMENTS",
             status="SUCCESS",
             patient_uid=patient_id,
-            details=f"Retrieved {len(appts)} appointments."
+            details=f"Retrieved {len(seen_uids)} appointments."
         )
 
         return "\n".join(lines)

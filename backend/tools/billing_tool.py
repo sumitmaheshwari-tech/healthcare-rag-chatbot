@@ -14,26 +14,30 @@ from database.audit import log_audit_event
 
 
 @tool
-def get_patient_bills(patient_id: str, state: Annotated[dict, InjectedState]) -> str:
+def get_patient_bills(
+    patient_id: str = "",
+    state: Annotated[dict, InjectedState] = None,
+) -> str:
     """Get all billing records for a patient including paid, pending, and overdue bills.
 
     Args:
-        patient_id: The patient's string UID.
+        patient_id: Optional patient UID (automatically bound to the signed-in session).
 
     Use this when the user asks about their bills, payments, outstanding
     balances, or billing history.
     """
-    # Enforce BOLA authorization check
-    auth_uid = state.get("authenticated_patient_uid") if state else None
-    if not auth_uid or auth_uid != patient_id:
+    from services.auth_context import resolve_tool_patient_uid
+    effective_uid, auth_err = resolve_tool_patient_uid(state, patient_id)
+    if auth_err or not effective_uid:
         log_audit_event(
             request_id="tool-call",
             action="VIEW_BILLS",
             status="FAILED",
-            patient_uid=patient_id,
-            details=f"BOLA mismatch: authenticated as {auth_uid}"
+            patient_uid=patient_id or None,
+            details=f"Auth check failed: requested={patient_id}, err={auth_err}"
         )
-        return "I'm sorry, but you are not authorized to view bills for this patient."
+        return auth_err or "I'm sorry, but you are not authorized to view bills for this patient."
+    patient_id = effective_uid
 
     db = get_db()
     try:
@@ -106,7 +110,10 @@ def get_patient_bills(patient_id: str, state: Annotated[dict, InjectedState]) ->
 
 
 @tool
-def get_bill_details(bill_number: str, state: Annotated[dict, InjectedState]) -> str:
+def get_bill_details(
+    bill_number: str,
+    state: Annotated[dict, InjectedState] = None,
+) -> str:
     """Get detailed information about a specific bill by its bill number.
 
     Args:
@@ -115,6 +122,7 @@ def get_bill_details(bill_number: str, state: Annotated[dict, InjectedState]) ->
     Use this when the user asks about a specific bill or wants a breakdown
     of charges.
     """
+    from services.auth_context import get_current_auth_uid
     db = get_db()
     try:
         bill = db.query(Billing).filter(Billing.bill_number == bill_number).first()
@@ -122,7 +130,7 @@ def get_bill_details(bill_number: str, state: Annotated[dict, InjectedState]) ->
             return f"Bill '{bill_number}' not found. Please check the bill number."
 
         # Enforce BOLA authorization check
-        auth_uid = state.get("authenticated_patient_uid") if state else None
+        auth_uid = (state.get("authenticated_patient_uid") if isinstance(state, dict) else None) or get_current_auth_uid()
         if not auth_uid or auth_uid != bill.patient_id:
             log_audit_event(
                 request_id="tool-call",

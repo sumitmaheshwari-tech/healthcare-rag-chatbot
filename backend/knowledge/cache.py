@@ -164,12 +164,12 @@ response_cache = RedisCache(ttl_seconds=settings.CACHE_RESPONSE_TTL, redis_url=s
 import hashlib
 import re
 
-# Intents whose responses are inherently user-specific or time-sensitive
-# and must NEVER be served from a shared cache.
-_UNCACHEABLE_INTENTS = frozenset({
-    "PROFILE_QUERY",   # Patient bills, records, personal info
-    "BOOKING_INTENT",  # Appointment availability changes in real time
-    "DIRECT_ACTION",   # Login, registration — stateful side-effects
+# Only static, context-independent intents are safe to serve from response cache.
+# Never cache BOOKING_INTENT, PROFILE_QUERY, DIRECT_ACTION, or GENERAL_KNOWLEDGE
+# (which includes multi-turn booking follow-ups like "tomorrow at 10 AM" or "Dr. Ananya").
+_CACHEABLE_INTENTS = frozenset({
+    "HOSPITAL_INFO",
+    "OUT_OF_DOMAIN",
 })
 
 def _normalize_query(query: str) -> str:
@@ -189,59 +189,63 @@ def _classify_intent_for_cache(query: str) -> str:
         return "GENERAL_KNOWLEDGE"
 
 def get_response_cache(query: str, patient_uid: str = "guest") -> str | None:
-    """Retrieve cached response if available for identical/similar queries.
-    
+    """Retrieve cached response if available for static hospital-info queries.
+
     Args:
         query: The raw user message.
-        patient_uid: Authenticated patient UID (used for cache key isolation).
-    
+        patient_uid: Authenticated patient UID (used for auth-state cache isolation).
+
     Returns:
-        Cached response text, or None on cache miss / uncacheable intent.
+        Cached response text, or None on cache miss / non-cacheable intent.
     """
     norm_q = _normalize_query(query)
-    if not norm_q or len(norm_q) < 3:
+    if not norm_q or len(norm_q) < 4:
         return None
 
     intent = _classify_intent_for_cache(query)
 
-    # Never serve stale cached results for user-specific intents
-    if intent in _UNCACHEABLE_INTENTS:
+    # Never serve cached results for transactional, personal, or multi-turn intents
+    if intent not in _CACHEABLE_INTENTS:
         return None
 
+    auth_scope = "auth" if (patient_uid and patient_uid != "guest") else "guest"
     query_hash = hashlib.md5(norm_q.encode('utf-8')).hexdigest()
-    key = f"resp:{intent}:{query_hash}"
+    key = f"resp:v2:{auth_scope}:{intent}:{query_hash}"
     hit = response_cache.get(key)
     if hit:
-        print(f"[CACHE HIT] Response cache matched key resp:{intent}:{query_hash[:8]}...")
+        print(f"[CACHE HIT] Response cache matched key {key[:32]}...")
     return hit
 
 def set_response_cache(query: str, response_text: str, patient_uid: str = "guest"):
-    """Store generated LLM response in cache.
-    
+    """Store generated LLM response in cache for static intents only.
+
     Args:
         query: The raw user message.
         response_text: The generated LLM response to cache.
-        patient_uid: Authenticated patient UID (used for cache key isolation).
+        patient_uid: Authenticated patient UID (used for auth-state cache isolation).
     """
     norm_q = _normalize_query(query)
-    if not norm_q or len(norm_q) < 3 or not response_text or len(response_text) < 10:
+    if not norm_q or len(norm_q) < 4 or not response_text or len(response_text) < 10:
         return
 
     intent = _classify_intent_for_cache(query)
 
-    # Do not cache user-specific or stateful intents
-    if intent in _UNCACHEABLE_INTENTS:
+    # Only cache static intents
+    if intent not in _CACHEABLE_INTENTS:
         return
 
-    # Do not cache error responses or emergency warnings
+    # Never cache error responses, emergency warnings, or auth-gate messages
     resp_lower = response_text.lower()
     if any(err_txt in resp_lower for err_txt in [
         "unavailable", "error", "emergency medical attention",
-        "rephrasing", "apologize", "try again"
+        "rephrasing", "apologize", "try again",
+        "sign in", "register", "anonymous", "not logged in",
+        "must be signed in", "not authorized"
     ]):
         return
 
+    auth_scope = "auth" if (patient_uid and patient_uid != "guest") else "guest"
     query_hash = hashlib.md5(norm_q.encode('utf-8')).hexdigest()
-    key = f"resp:{intent}:{query_hash}"
+    key = f"resp:v2:{auth_scope}:{intent}:{query_hash}"
     response_cache.set(key, response_text)
-    print(f"[CACHE SET] Stored response for key resp:{intent}:{query_hash[:8]}...")
+    print(f"[CACHE SET] Stored response for key {key[:32]}...")

@@ -68,9 +68,11 @@ def search_hospital_knowledge(
     from knowledge.ingest import get_vectorstore, get_bm25_retriever, _get_embeddings
 
     # 1. Namespacing the cache key by patient_uid to prevent cross-tenant leaks
+    from services.auth_context import get_current_auth_uid
     patient_uid = "guest"
-    if state and state.get("authenticated_patient_uid"):
-        patient_uid = state.get("authenticated_patient_uid")
+    resolved_uid = (state.get("authenticated_patient_uid") if isinstance(state, dict) else None) or get_current_auth_uid()
+    if resolved_uid:
+        patient_uid = resolved_uid
 
     cache_key = f"{patient_uid}:{query.strip()}"
 

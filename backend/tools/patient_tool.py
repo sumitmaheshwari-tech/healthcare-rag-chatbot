@@ -17,30 +17,36 @@ from database.audit import log_audit_event
 
 
 @tool
-def get_patient_info(patient_id: str, state: Annotated[dict, InjectedState]) -> str:
+def get_patient_info(
+    patient_id: str = "",
+    state: Annotated[dict, InjectedState] = None,
+) -> str:
     """Get a patient's profile information including name, age, contact details,
     and blood group.
 
     Args:
-        patient_id: The unique patient UID (e.g. pat-rahul-uuid).
+        patient_id: Optional patient UID (automatically bound to the signed-in session).
 
     Use this when the user asks about their personal information or profile.
     """
-    # Enforce BOLA authorization check
-    auth_uid = state.get("authenticated_patient_uid") if state else None
-    if not auth_uid or auth_uid != patient_id:
+    from services.auth_context import resolve_tool_patient_uid
+    from services.serverless_store import rehydrate_patient_by_uid
+
+    effective_uid, auth_err = resolve_tool_patient_uid(state, patient_id)
+    if auth_err or not effective_uid:
         log_audit_event(
             request_id="tool-call",
             action="VIEW_PROFILE",
             status="FAILED",
-            patient_uid=patient_id,
-            details=f"Unauthorized access attempt by authenticated user: {auth_uid}"
+            patient_uid=patient_id or None,
+            details=f"Auth check failed: requested={patient_id}, err={auth_err}"
         )
-        return "I'm sorry, but you are not authorized to view that patient's records."
+        return auth_err or "I'm sorry, but you are not authorized to view that patient's records."
+    patient_id = effective_uid
 
     db = get_db()
     try:
-        patient = db.query(Patient).filter(Patient.id == patient_id).first()
+        patient = rehydrate_patient_by_uid(db, patient_id)
         if not patient:
             log_audit_event(
                 request_id="tool-call",
@@ -78,27 +84,31 @@ def get_patient_info(patient_id: str, state: Annotated[dict, InjectedState]) -> 
 
 
 @tool
-def get_medical_history(patient_id: str, state: Annotated[dict, InjectedState]) -> str:
+def get_medical_history(
+    patient_id: str = "",
+    state: Annotated[dict, InjectedState] = None,
+) -> str:
     """Get a patient's medical history including past visits, lab results,
     prescriptions, and imaging reports.
 
     Args:
-        patient_id: The unique patient UID (e.g. pat-rahul-uuid).
+        patient_id: Optional patient UID (automatically bound to the signed-in session).
 
     Use this when the user asks about their medical records, past visits,
     test results, prescriptions, or diagnoses.
     """
-    # Enforce BOLA authorization check
-    auth_uid = state.get("authenticated_patient_uid") if state else None
-    if not auth_uid or auth_uid != patient_id:
+    from services.auth_context import resolve_tool_patient_uid
+    effective_uid, auth_err = resolve_tool_patient_uid(state, patient_id)
+    if auth_err or not effective_uid:
         log_audit_event(
             request_id="tool-call",
             action="VIEW_MEDICAL_HISTORY",
             status="FAILED",
-            patient_uid=patient_id,
-            details=f"Unauthorized access attempt by authenticated user: {auth_uid}"
+            patient_uid=patient_id or None,
+            details=f"Auth check failed: requested={patient_id}, err={auth_err}"
         )
-        return "I'm sorry, but you are not authorized to view that patient's records."
+        return auth_err or "I'm sorry, but you are not authorized to view that patient's records."
+    patient_id = effective_uid
 
     db = get_db()
     try:
